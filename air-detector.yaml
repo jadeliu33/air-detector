@@ -1,0 +1,439 @@
+# 空气检测器：ESP32-S3 + PMS5003T + SCD40 + SSD1315 OLED + MOS斩波PWM风扇（含滤芯/传感器寿命跟踪）
+substitutions:
+  name: air-detector
+  friendly_name: 空气检测器
+  filter_life_hours: "500"    # 滤芯/过滤棉累计运行小时寿命
+  laser_life_hours: "8000"    # PMS5003T 激光头标称寿命小时
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2024.11.0
+  on_boot:
+    # 启动最早期主动拉低风扇PWM脚，避免上电/重启瞬间该脚悬空导致风扇fail-safe全速约1秒
+    - priority: 2000
+      then:
+        - lambda: |-
+            gpio_reset_pin(static_cast<gpio_num_t>(15));
+            gpio_set_direction(static_cast<gpio_num_t>(15), GPIO_MODE_OUTPUT);
+            gpio_set_level(static_cast<gpio_num_t>(15), 0);
+    # 启动计数器：存flash，每次重启+1
+    - priority: -200
+      then:
+        - lambda: |-
+            id(boot_count) += 1;
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf  # S3 推荐 IDF 框架，USB 识别更稳
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # 连不上 WiFi 时开出热点（凭据见 secrets.yaml），可浏览器直连配置
+  ap:
+    ssid: "Air-Detector Fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+# 设备自带网页：手机/电脑浏览器打开 http://192.168.3.165 即可查看数据
+web_server:
+  port: 80
+
+# NTP时间源（OLED 显示时段切换用：06:15~21:30 亮屏，其余熄屏）
+time:
+  - platform: sntp
+    id: ntp_time
+    timezone: "Asia/Shanghai"
+
+# 两条 I2C 总线：bus_oled 走 GPIO8/9 接 OLED；bus_co2 走 GPIO17/18 单独接 SCD40
+i2c:
+  - id: bus_oled
+    sda: GPIO8
+    scl: GPIO9
+    scan: true   # 启动日志会打印扫到的 I2C 地址，用于排查 OLED 接线
+    frequency: 400kHz
+  - id: bus_co2
+    sda: GPIO17
+    scl: GPIO18
+    scan: true   # SCD40 正常应扫到 0x62
+    frequency: 100kHz
+
+# 风扇经低边MOS模块调速：GPIO15 -> 模块信号PWM+，模块信号GND与ESP32 GND共地；风扇蓝线不接
+output:
+  - platform: ledc
+    pin: GPIO15
+    frequency: 10000 Hz   # 模块规格上限20kHz，取10kHz留余量；低边MOS斩波供电调速
+    id: fan_pwm_out
+
+fan:
+  - platform: speed
+    output: fan_pwm_out
+    name: "Fan"
+    id: the_fan
+
+# 自动模式开关：开启后按 PM2.5 自动调速（缓速爬坡），关闭则手动控制
+switch:
+  - platform: template
+    name: "Fan Auto"
+    id: fan_auto
+    optimistic: true
+    restore_mode: ALWAYS_ON   # 每次上电强制开启自动模式，避免被静默关闭后长期不调速
+
+# PMS5003T（带温湿度版）：VCC->5V, GND->GND, TX->GPIO4, RX->GPIO5
+uart:
+  rx_pin: GPIO4
+  tx_pin: GPIO5
+  baud_rate: 9600
+
+display:
+  - platform: ssd1306_i2c  # SSD1315 兼容 SSD1306 指令集
+    i2c_id: bus_oled
+    model: "SSD1306 128x64"
+    address: 0x3C
+    update_interval: 1s
+    contrast: 80%
+    lambda: |-
+      auto now = id(ntp_time).now();
+      int minutes = now.hour * 60 + now.minute;
+      bool daytime = (minutes >= 6 * 60 + 15) && (minutes <= 21 * 60 + 30);
+      auto *ssd = static_cast<esphome::ssd1306_base::SSD1306 *>(&it);
+      if (!daytime) {
+        ssd->turn_off();
+        return;
+      }
+      ssd->turn_on();
+      float aqi = id(aqi_us).state;
+      const char* cat = "--";
+      if (!std::isnan(aqi)) {
+        if (aqi <= 50) cat = "Good";
+        else if (aqi <= 100) cat = "Moderate";
+        else if (aqi <= 150) cat = "USG";
+        else if (aqi <= 200) cat = "Unhealthy";
+        else if (aqi <= 300) cat = "V.Unhealthy";
+        else cat = "Hazardous";
+      }
+      it.printf(0, 0, id(font_default), "AQI(US): %.0f %s", aqi, cat);
+      it.printf(0, 16, id(font_default), "PM2.5: %.0f ug/m3", id(pm25).state);
+      it.printf(0, 32, id(font_default), "CO2: %.0f ppm", id(co2_ppm).state);
+      it.printf(0, 48, id(font_default), "%.1fC  %.0f%%", id(temp).state, id(hum).state);
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_default
+    size: 14
+
+# 传感器：PMS5003T 激光 PM2.5 + 温湿度；SCD40 CO2
+sensor:
+  - platform: pmsx003
+    type: PMS5003T
+    pm_1_0:
+      name: "PM1.0"
+      id: pm10
+    pm_2_5:
+      name: "PM2.5"
+      id: pm25
+    pm_10_0:
+      name: "PM10"
+      id: pm100
+    temperature:
+      name: "Temperature"
+      id: temp
+    humidity:
+      name: "Humidity"
+      id: hum
+    update_interval: 30s
+
+  # SCD40 CO2 传感器（走 GPIO17/18 的第二条 I2C 总线，地址 0x62）
+  - platform: scd4x
+    i2c_id: bus_co2
+    address: 0x62
+    co2:
+      name: "CO2"
+      id: co2_ppm
+    temperature:
+      name: "SCD40 Temperature"
+      id: co2_temp
+    humidity:
+      name: "SCD40 Humidity"
+      id: co2_hum
+    automatic_self_calibration: true
+    altitude_compensation: "0m"
+    temperature_offset: "4°C"
+    measurement_mode: periodic
+    update_interval: 30s
+
+  - platform: wifi_signal
+    name: "WiFi RSSI"
+    update_interval: 60s
+
+  # 风扇实际转速百分比（fan 的转速是属性，HA 画不了曲线，故单独做成数值传感器）
+  - platform: template
+    name: "Fan Speed"
+    id: fan_speed_sensor
+    unit_of_measurement: "%"
+    icon: mdi:fan
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: |-
+      if (!id(the_fan).state)
+        return 0;
+      return id(the_fan).speed;
+
+  # ===== 寿命跟踪 =====
+  - platform: template
+    name: "Fan Runtime"
+    id: fan_runtime_h
+    unit_of_measurement: "h"
+    icon: mdi:clock-outline
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'return id(fan_hours);'
+
+  - platform: template
+    name: "Device Uptime"
+    id: device_uptime_h
+    unit_of_measurement: "h"
+    icon: mdi:power-plug
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: 'return id(up_hours);'
+
+  # 剩余寿命百分比：滤芯按风扇累计运行小时，激光头按整机通电小时
+  - platform: template
+    name: "Filter Life Left"
+    id: filter_life
+    unit_of_measurement: "%"
+    icon: mdi:air-filter
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float left = 100.0f - (id(fan_hours) / ${filter_life_hours}) * 100.0f;
+      if (left < 0) left = 0;
+      return (int) left;
+
+  - platform: template
+    name: "Laser Life Left"
+    id: laser_life
+    unit_of_measurement: "%"
+    icon: mdi:laser-pointer
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float left = 100.0f - (id(up_hours) / ${laser_life_hours}) * 100.0f;
+      if (left < 0) left = 0;
+      return (int) left;
+
+  # 累计启动次数（存flash）：隔天数值上涨说明设备在重启
+  - platform: template
+    name: "Boot Count"
+    id: boot_count_sensor
+    icon: mdi:restart
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'return id(boot_count);'
+
+  # US EPA AQI（2024 断点，基于 PM2.5 分段线性插值）
+  - platform: template
+    name: "AQI (US EPA)"
+    id: aqi_us
+    unit_of_measurement: "AQI"
+    icon: mdi:blur
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      const float B[] = {0.0, 9.1, 35.5, 55.5, 125.5, 225.5, 325.5};
+      const float C[] = {9.0, 35.4, 55.4, 125.4, 225.4, 325.4, 500.4};
+      const int LO[] = {0, 51, 101, 151, 201, 301, 401};
+      const int HI[] = {50, 100, 150, 200, 300, 400, 500};
+      float pm = id(pm25).state;
+      if (std::isnan(pm))
+        return {};
+      for (int i = 0; i < 7; i++) {
+        if (pm <= C[i]) {
+          return (int) (LO[i] + (pm - B[i]) / (C[i] - B[i]) * (HI[i] - LO[i]));
+        }
+      }
+      return 500;
+
+# 自动调速：每30秒判定目标档位（连续4周期=2分钟稳定才确认），每10秒缓速爬坡（仅Fan Auto开启时生效）
+# 档位：<5 停转 | 5~14 -> 15% | 15~34 -> 25% | 35~74 -> 50% | 75~114 -> 75% | >=115 -> 100%
+# 夜间(22:00-08:00)：档位上限压到 20%，爬坡步进 0.5%/10秒；白天 10%/10秒；PM>150 时不爬坡直接跳档
+interval:
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            switch.is_on: fan_auto
+          then:
+            - lambda: |-
+                float pm = id(pm25).state;
+                if (std::isnan(pm))
+                  return;
+                float target;
+                if (pm < 5) target = -1.0f;
+                else if (pm < 15) target = 0.15f;
+                else if (pm < 35) target = 0.25f;
+                else if (pm < 75) target = 0.50f;
+                else if (pm < 115) target = 0.75f;
+                else target = 1.0f;
+                auto nnow = id(ntp_time).now();
+                bool night = !nnow.is_valid() ? true : (nnow.hour >= 22 || nnow.hour < 8);
+                if (night && target > 0.20f)
+                  target = 0.20f;
+                id(fan_jump) = (pm > 150) ? 1 : 0;   // PM>150 mark severe: jump without ramp
+                if (target == id(fan_applied)) { id(fan_streak) = 0; return; }
+                if (target != id(fan_target)) { id(fan_target) = target; id(fan_streak) = 1; return; }
+                id(fan_streak) += 1;
+                if (id(fan_streak) < 4) return;
+                id(fan_applied) = target;
+                id(fan_streak) = 0;
+
+  - interval: 10s
+    then:
+      - if:
+          condition:
+            switch.is_on: fan_auto
+          then:
+            - lambda: |-
+                float want = id(fan_applied);
+                float cur = id(fan_cmd);
+                if (cur == -2.0f) {
+                  cur = id(the_fan).state ? (id(the_fan).speed / 100.0f) : -1.0f;
+                  id(fan_cmd) = cur;
+                }
+                auto nnow2 = id(ntp_time).now();
+                bool night2 = !nnow2.is_valid() ? true : (nnow2.hour >= 22 || nnow2.hour < 8);
+                float step = night2 ? 0.005f : 0.10f;   // 白天10%/10秒
+                if (id(fan_jump)) step = 1.0f;            // PM>150 直接跳档
+                float next;
+                if (want < 0.0f) {
+                  if (cur < 0.0f) return;
+                  next = cur - step;
+                  if (next <= 0.05f) {
+                    id(the_fan).turn_off().perform();
+                    id(fan_cmd) = -1.0f;
+                    return;
+                  }
+                } else {
+                  if (cur < 0.0f) { next = 0.05f; }
+                  else if (cur < want) next = (cur + step > want) ? want : cur + step;
+                  else if (cur > want) next = (cur - step < want) ? want : cur - step;
+                  else return;
+                }
+                id(fan_cmd) = next;
+                auto call = id(the_fan).turn_on();
+                call.set_speed((int) (next * 100 + 0.5));
+                call.perform();
+
+  # 每分钟累加运行时间
+  - interval: 60s
+    then:
+      - lambda: |-
+          id(up_minutes) += 1;
+          if (id(the_fan).state)
+            id(fan_minutes) += 1;
+
+  # 每小时才写一次 flash，把分钟折算成小时累加
+  - interval: 60min
+    then:
+      - lambda: |-
+          id(fan_hours) += id(fan_minutes) / 60.0;
+          id(up_hours) += id(up_minutes) / 60.0;
+          id(fan_minutes) = 0;
+          id(up_minutes) = 0;
+
+globals:
+  # 寿命统计：分钟数只在内存累加，每小时才写一次 flash（避免磨损）
+  - id: fan_minutes
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: up_minutes
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: fan_hours
+    type: float
+    restore_value: yes
+    initial_value: '0'
+  - id: up_hours
+    type: float
+    restore_value: yes
+    initial_value: '0'
+  - id: boot_count
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: fan_applied
+    type: float
+    restore_value: no
+    initial_value: '-2'
+  - id: fan_target
+    type: float
+    restore_value: no
+    initial_value: '-2'
+  - id: fan_streak
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: fan_cmd
+    type: float
+    restore_value: no
+    initial_value: '-2'
+  - id: fan_jump
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+text_sensor:
+  # 一句话维护提示：谁先到期提醒谁
+  - platform: template
+    name: "Maintenance"
+    id: maintenance
+    icon: mdi:wrench
+    update_interval: 60s
+    lambda: |-
+      int f = (int) id(filter_life).state;
+      int l = (int) id(laser_life).state;
+      char buf[48];
+      if (f <= 0 && l <= 0) snprintf(buf, sizeof(buf), "Filter+Laser END");
+      else if (f <= 10)     snprintf(buf, sizeof(buf), "REPLACE FILTER %d%%", f);
+      else if (l <= 10)     snprintf(buf, sizeof(buf), "LASER END %d%%", l);
+      else                  snprintf(buf, sizeof(buf), "F%d%% L%d%% OK", f, l);
+      return {buf};
+
+  - platform: template
+    name: "Restart Reason"
+    icon: mdi:restart
+    update_interval: 60s
+    lambda: |-
+      switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:  return {"Power on / 断电重启"};
+        case ESP_RST_EXT:      return {"外部复位"};
+        case ESP_RST_SW:       return {"软件重启(OTA/命令)"};
+        case ESP_RST_PANIC:    return {"崩溃 Panic"};
+        case ESP_RST_INT_WDT:  return {"中断看门狗"};
+        case ESP_RST_TASK_WDT: return {"任务看门狗"};
+        case ESP_RST_WDT:      return {"看门狗"};
+        case ESP_RST_BROWNOUT: return {"掉电欠压 Brownout"};
+        case ESP_RST_DEEPSLEEP: return {"深睡唤醒"};
+        default:               return {"其他"};
+      }
+
+  - platform: wifi_info
+    ip_address:
+      name: "IP Address"
+      id: ip_addr
