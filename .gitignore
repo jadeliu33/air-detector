@@ -1,0 +1,38 @@
+# Gitignore settings for ESPHome
+# This is an example and may include too much for your use-case.
+# You can modify this file to suit your needs.
+/.esphome/
+/secrets.yaml
+# 调试产物与备份（不入库）
+*.log
+*.bak
+*.bak2
+*.no-fan-backup
+*.out.txt
+compile_out.txt
+config_out.txt
+boot_log.txt
+ota_log.txt
+fan_log*.txt
+st*.txt
+chk*.txt
+spike.txt
+dump.txt
+now.txt
+base.txt
+bc.txt
+rr*.txt
+pm*.txt
+stab*.txt
+verify.txt
+load.txt
+pre.txt
+final.txt
+state.txt
+read_state.py
+fan_test.py
+__pycache__/
+
+# 根目录所有调试输出文本
+/*.txt
+/*.py
